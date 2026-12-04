@@ -244,7 +244,7 @@ POST `/v1/runtime/connections` with `Authorization: Bearer <Fleet token>`:
 {"service":{"namespace":"<namespace-id>","workload":"comfy","service":"http"}}
 ```
 
-Returns one descriptor per current ready execution: execution identity, service, opaque `route_id`, HTTPS `base_url`, access `token`, and `expires_at`. Use `X-Trusted-Access: <token>` on the relay. Preserve the application's native Authorization header. Tokens expire after 15 minutes; refresh before a new request. Refresh with the same `execution` or `route_id` to preserve stateful affinity. An expired/removed instance returns 503; it is never redirected to a replacement. An active stream ends at grant expiry; do not replay state-changing requests automatically.
+Returns one descriptor per current ready execution: execution identity, service, opaque `route_id`, HTTPS `base_url`, access `token`, and `expires_at`. Use `X-Trusted-Access: <token>` on the relay. Preserve the application's native Authorization header. Tokens expire after 15 minutes; refresh before a new request. Refresh with the same `execution` or `route_id` to preserve stateful affinity. A client that keys its executions by allocation sends `"allocation_id"` instead: it selects that allocation's one ready execution, whatever its lease or generation, with no discovery first; while a replacement starts and both are listed, it answers 503. An expired/removed instance returns 503; it is never redirected to a replacement. An active stream ends at grant expiry; do not replay state-changing requests automatically.
 
 Waiting for HTTP response headers uses that same access deadline, including for
 long uploads, inference and remote exec; there is no separate 30-second cutoff.
