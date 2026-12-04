@@ -127,7 +127,8 @@ pub struct ConnectionRequest {
     /// Stable opaque address saved by clients; never resolves to a replacement.
     pub route_id: Option<String>,
     /// Selects the one ready execution of this allocation, whatever its lease or
-    /// generation: a client keyed by allocation needs no discovery first.
+    /// generation: a client keyed by allocation needs no discovery first. It
+    /// follows replacements, so it never pins an `http_request` invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation_id: Option<String>,
     #[serde(default)]
@@ -140,9 +141,10 @@ pub struct ConnectionRequest {
 }
 
 impl ConnectionRequest {
-    /// Whether the request names a single execution rather than discovering all.
+    /// Whether the request names one execution that a replacement never takes
+    /// over, as a single invocation needs.
     fn pins(&self) -> bool {
-        self.execution.is_some() || self.route_id.is_some() || self.allocation_id.is_some()
+        self.execution.is_some() || self.route_id.is_some()
     }
 
     /// Whether `execution` passes the request's execution and allocation selectors.

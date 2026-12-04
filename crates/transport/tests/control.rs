@@ -255,7 +255,8 @@ async fn control_uses_live_fleet_scope_and_binds_node_and_stateful_clients() {
             .send()
             .await
             .unwrap();
-        if selector.as_object().unwrap().is_empty() {
+        if selector.get("execution").is_none() && selector.get("route_id").is_none() {
+            // An allocation follows replacements, so it cannot pin an invocation.
             assert_eq!(response.status(), 400);
         } else if selector.get("execution").is_some() && selector.get("route_id").is_some() {
             assert_eq!(response.status(), 503);
