@@ -241,6 +241,7 @@ async fn control_uses_live_fleet_scope_and_binds_node_and_stateful_clients() {
         json!({"execution":execution}),
         json!({"route_id":bound[0]["route_id"]}),
         json!({"execution":execution,"route_id":discover[1]["route_id"]}),
+        json!({"allocation_id":execution["allocation_id"]}),
     ] {
         let mut invocation = json!({"service":service,"http_request":binding});
         invocation
@@ -254,7 +255,8 @@ async fn control_uses_live_fleet_scope_and_binds_node_and_stateful_clients() {
             .send()
             .await
             .unwrap();
-        if selector.as_object().unwrap().is_empty() {
+        if selector.get("execution").is_none() && selector.get("route_id").is_none() {
+            // An allocation follows replacements, so it cannot pin an invocation.
             assert_eq!(response.status(), 400);
         } else if selector.get("execution").is_some() && selector.get("route_id").is_some() {
             assert_eq!(response.status(), 503);
@@ -286,6 +288,34 @@ async fn control_uses_live_fleet_scope_and_binds_node_and_stateful_clients() {
             .status(),
         400
     );
+    // An allocation selects its one execution without discovery, never another's.
+    view.lock().unwrap()["runtime_instances"] = json!([first, second]);
+    let by_allocation = |allocation: Value| {
+        http.post(format!("{base}v1/runtime/connections"))
+            .bearer_auth("film-user")
+            .json(&json!({"service":service,"allocation_id":allocation}))
+            .send()
+    };
+    let connections: Vec<Value> = by_allocation(json!("comfy-1"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0]["execution"], second["execution"]);
+    assert_eq!(by_allocation(json!("comfy-9")).await.unwrap().status(), 503);
+    for invalid in [json!(""), json!("a".repeat(257)), json!("a\0b")] {
+        assert_eq!(by_allocation(invalid).await.unwrap().status(), 400);
+    }
+    // While a replacement starts, its allocation lists two executions: no single route yet.
+    let mut replacement = second.clone();
+    replacement["execution"]["lease_id"] = json!("third");
+    replacement["execution"]["generation"] = json!(2);
+    view.lock().unwrap()["runtime_instances"] = json!([first, second, replacement]);
+    assert_eq!(by_allocation(json!("comfy-1")).await.unwrap().status(), 503);
     *view.lock().unwrap() = original;
 
     let access = || {

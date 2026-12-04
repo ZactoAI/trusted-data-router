@@ -126,6 +126,11 @@ pub struct ConnectionRequest {
     pub execution: Option<ExecutionIdentity>,
     /// Stable opaque address saved by clients; never resolves to a replacement.
     pub route_id: Option<String>,
+    /// Selects the one ready execution of this allocation, whatever its lease or
+    /// generation: a client keyed by allocation needs no discovery first. It
+    /// follows replacements, so it never pins an `http_request` invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_id: Option<String>,
     #[serde(default)]
     pub http_request: Option<grants::HttpRequestBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +138,35 @@ pub struct ConnectionRequest {
     /// A backend can shorten a grant to the remaining authenticated session life.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+}
+
+impl ConnectionRequest {
+    /// Whether the request names one execution that a replacement never takes
+    /// over, as a single invocation needs.
+    fn pins(&self) -> bool {
+        self.execution.is_some() || self.route_id.is_some()
+    }
+
+    /// Whether `execution` passes the request's execution and allocation selectors.
+    fn admits(&self, execution: &ExecutionIdentity) -> bool {
+        self.execution.as_ref().is_none_or(|e| e == execution)
+            && self
+                .allocation_id
+                .as_ref()
+                .is_none_or(|a| a == &execution.allocation_id)
+    }
+
+    fn validate(&self) -> Result<()> {
+        // The bounds the shim applies to an allocation id.
+        if self
+            .allocation_id
+            .as_ref()
+            .is_some_and(|a| a.is_empty() || a.len() > 256 || a.contains('\0'))
+        {
+            return Err(Error::InvalidContract);
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -512,11 +546,12 @@ impl Gateway {
         {
             return Err(Error::InvalidContract);
         }
+        request.validate()?;
         if let Some(binding) = &request.http_request {
             binding.validate()?;
             // Consumption is durable on the selected node, not shared across
             // replicas. One invocation must never produce fallback routes.
-            if request.execution.is_none() && request.route_id.is_none() {
+            if !request.pins() {
                 return Err(Error::InvalidContract);
             }
         }
@@ -573,11 +608,7 @@ impl Gateway {
         };
         let mut selected = Vec::new();
         for instance in self.instances(fleet_token, &request.service).await? {
-            if request
-                .execution
-                .as_ref()
-                .is_some_and(|e| e != &instance.execution)
-            {
+            if !request.admits(&instance.execution) {
                 continue;
             }
             let mut grant = self.grant(
@@ -611,6 +642,11 @@ impl Gateway {
         }
         if request.http_request.is_some() && selected.len() != 1 {
             return Err(Error::InvalidContract);
+        }
+        if request.allocation_id.is_some() && selected.len() != 1 {
+            // An allocation runs one execution at a time; while Fleet lists two
+            // (a replacement starting) there is no single route yet.
+            return Err(Error::Unavailable);
         }
         let signing_key = self.checked_signing_key()?;
         let mut output = Vec::with_capacity(selected.len());
