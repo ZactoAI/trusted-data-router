@@ -24,6 +24,9 @@ use trusted_data_router::ServiceSpec;
 const NODE_AUDIENCE: &str = "trusted-runtime-node/v1";
 const NODE_LIFETIME: u64 = 30 * 86400;
 const GRANT_LIFETIME: u64 = 900;
+/// How long a connection requested by allocation waits for the stopped pod it woke.
+const WAKE_TIMEOUT: Duration = Duration::from_secs(90);
+const WAKE_POLL: Duration = Duration::from_secs(1);
 /// A renewable node transport lease, independent of application Access expiry.
 /// Fleet readiness must be rechecked before each renewal. Existing streams are
 /// drained by the relay at expiry even if the node stops contacting the gateway.
@@ -486,6 +489,43 @@ impl Gateway {
             })
             .collect())
     }
+    /// Asks Fleet to start the stopped pod `allocation` of the requested workload, then
+    /// waits up to `WAKE_TIMEOUT` for it to be ready. Fleet decides whether the caller
+    /// may wake it; a workload without pods answers no, and nothing waits.
+    async fn wake(
+        &self,
+        token: &str,
+        request: &ConnectionRequest,
+        allocation: &str,
+    ) -> Result<Vec<Instance>> {
+        let service = &request.service;
+        let mut url = self.fleet.clone();
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidContract)?
+            .extend(["apps", &service.workload, "pods", allocation, "wake"]);
+        url.query_pairs_mut()
+            .append_pair("namespace", &service.namespace);
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if response.status() != reqwest::StatusCode::ACCEPTED {
+            return Ok(Vec::new());
+        }
+        let deadline = tokio::time::Instant::now() + WAKE_TIMEOUT;
+        loop {
+            let instances = self.instances(token, service).await?;
+            if instances.iter().any(|i| request.admits(&i.execution))
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Ok(instances);
+            }
+            tokio::time::sleep(WAKE_POLL).await;
+        }
+    }
     fn grant(
         &self,
         execution: ExecutionIdentity,
@@ -606,8 +646,14 @@ impl Gateway {
         } else {
             None
         };
+        let mut instances = self.instances(fleet_token, &request.service).await?;
+        if let Some(allocation) = request.allocation_id.as_deref() {
+            if !instances.iter().any(|i| request.admits(&i.execution)) {
+                instances = self.wake(fleet_token, &request, allocation).await?;
+            }
+        }
         let mut selected = Vec::new();
-        for instance in self.instances(fleet_token, &request.service).await? {
+        for instance in instances {
             if !request.admits(&instance.execution) {
                 continue;
             }

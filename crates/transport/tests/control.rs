@@ -72,6 +72,24 @@ async fn control_uses_live_fleet_scope_and_binds_node_and_stateful_clients() {
             _ => Err(StatusCode::FORBIDDEN),
         }
     }
+    // Fleet starts a stopped pod on a wake; only "comfy-7" is one here.
+    async fn wake(
+        State(view): State<Arc<Mutex<Value>>>,
+        axum::extract::Path(key): axum::extract::Path<String>,
+    ) -> StatusCode {
+        let mut view = view.lock().unwrap();
+        if key != "comfy-7" {
+            return StatusCode::NOT_FOUND;
+        }
+        let mut woken = view["runtime_instances"][0].clone();
+        woken["execution"]["allocation_id"] = json!("comfy-7");
+        woken["execution"]["lease_id"] = json!("woken");
+        view["runtime_instances"]
+            .as_array_mut()
+            .unwrap()
+            .push(woken);
+        StatusCode::ACCEPTED
+    }
     let (fleet, fleet_task) = listen(
         Router::new()
             .route("/access", get(|headers: HeaderMap| async move { Json(json!({"permissions":if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer administrator") {vec!["admin"]} else {vec!["read"]}})) }))
@@ -79,6 +97,7 @@ async fn control_uses_live_fleet_scope_and_binds_node_and_stateful_clients() {
                 Json(json!({"principal":request["principal"],"session":request["session"],"policy_version":7,"policy_sha256":"ef".repeat(32)}))
             }))
             .route("/apps/comfy", get(app))
+            .route("/apps/comfy/pods/{key}/wake", axum::routing::post(wake))
             .with_state(view.clone()),
     )
     .await;
@@ -307,6 +326,18 @@ async fn control_uses_live_fleet_scope_and_binds_node_and_stateful_clients() {
     assert_eq!(connections.len(), 1);
     assert_eq!(connections[0]["execution"], second["execution"]);
     assert_eq!(by_allocation(json!("comfy-9")).await.unwrap().status(), 503);
+    // A stopped pod's allocation wakes it, and the connection waits for it to be ready.
+    let woken: Vec<Value> = by_allocation(json!("comfy-7"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0]["execution"]["lease_id"], "woken");
+    view.lock().unwrap()["runtime_instances"] = json!([first, second]);
     for invalid in [json!(""), json!("a".repeat(257)), json!("a\0b")] {
         assert_eq!(by_allocation(invalid).await.unwrap().status(), 400);
     }
