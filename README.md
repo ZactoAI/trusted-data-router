@@ -187,7 +187,7 @@ endpoints remain for existing deployments until migration acceptance and removal
 Fleet admission and exact-instance authorization remain the Router's responsibility.
 
 **Handover/WIP:** strict WebSocket attach acceptance currently fails on missing
-subprotocol negotiation ([#11](https://github.com/attestx/trusted-data-router/issues/11)).
+subprotocol negotiation ([#11](https://github.com/ZactoAI/trusted-data-router/issues/11)).
 Deployment packaging, application migration and removal of legacy transport are
 unfinished. This branch is not approval for a production migration.
 
