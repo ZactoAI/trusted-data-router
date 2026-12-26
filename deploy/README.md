@@ -45,9 +45,21 @@ The plaintext relay port is neither published nor bound to a non-loopback addres
 The two containers run without capabilities or a Docker socket, with read-only
 root filesystems. Only the relay can write its state directory.
 
-For upgrades, update the pinned image and run `up -d --wait` for the **whole
-project**, so Compose recreates the proxy when the relay network namespace changes.
-Existing streams disconnect and clients reconnect; requests are never replayed.
+For upgrades, update the pinned image and pull it, then stop the relay before
+running `up -d --wait` for the **whole project**, so Compose recreates the proxy when
+the relay network namespace changes:
+
+```sh
+docker compose --env-file /private/router.env -f deploy/docker-compose.yml pull
+docker compose --env-file /private/router.env -f deploy/docker-compose.yml stop router
+docker compose --env-file /private/router.env -f deploy/docker-compose.yml up -d --wait
+```
+
+`stop router` drains it: new requests get 503 without reaching a node, so they are safe
+to retry, and requests in progress have 30 seconds to finish. It returns as soon as they
+have. Streams still open then disconnect and clients reconnect; requests are never
+replayed. `up` alone stops the proxy first, which leaves requests 10 seconds and always
+takes them, because node connections stay open.
 Renew TLS files atomically and run `docker compose ... exec tls nginx -s reload`.
 Back up SQLite using its backup API, or stop the project before copying the entire
 state directory. Preserve router identity, cursor, revocations and Fleet's database

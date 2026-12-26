@@ -4,6 +4,8 @@ services:
     image: ${TRUSTED_ROUTER_IMAGE:?Set an immutable GHCR image tag or digest}
     user: ${TRUSTED_ROUTER_UID:-10001}:${TRUSTED_ROUTER_GID:-10001}
     restart: unless-stopped
+    # Longer than the relay lets streams finish after SIGTERM (30 seconds).
+    stop_grace_period: 35s
     init: true
     read_only: true
     cap_drop: [ALL]

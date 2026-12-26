@@ -41,6 +41,9 @@ use tokio_util::{
 mod chisel;
 mod chisel_access;
 
+/// How long a stopping relay lets the streams it admitted finish.
+pub const DRAIN: Duration = Duration::from_secs(30);
+
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 type Stream = Box<dyn Io>;
@@ -126,6 +129,7 @@ pub struct Relay {
     storage_slot: Arc<Semaphore>,
     serial: AtomicU64,
     watchdog_started: AtomicBool,
+    draining: AtomicBool,
     chisel: Mutex<Option<Arc<crate::chisel::Broker>>>,
     chisel_access: Mutex<HashMap<String, Arc<chisel_access::ClientSession>>>,
     // Reverse loopback ports still referenced by a live Chisel session.
@@ -161,6 +165,7 @@ impl Relay {
             storage_slot: Arc::new(Semaphore::new(1)),
             serial: AtomicU64::new(1),
             watchdog_started: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             chisel: Mutex::new(None),
             chisel_access: Mutex::new(HashMap::new()),
             reverse_ports: Mutex::new(HashSet::new()),
@@ -281,12 +286,43 @@ impl Relay {
         listener: TcpListener,
         origins: &[String],
     ) -> std::io::Result<()> {
+        self.serve_until(listener, origins, CancellationToken::new())
+            .await
+    }
+    /// Serve until `stop`, then drain: answer 503 to new work, which is safe to
+    /// retry since it reached no node, and let admitted streams finish for up to
+    /// [`DRAIN`]. Nodes stay connected, and renew their leases, until then.
+    pub async fn serve_until(
+        self: Arc<Self>,
+        listener: TcpListener,
+        origins: &[String],
+        stop: CancellationToken,
+    ) -> std::io::Result<()> {
         if !listener.local_addr()?.ip().is_loopback() {
             return Err(std::io::Error::other(
                 "TLS proxy must reach a loopback listener",
             ));
         }
-        axum::serve(listener, browser_router(self.router(), origins)?).await
+        let idle = CancellationToken::new();
+        let server = axum::serve(listener, browser_router(self.clone().router(), origins)?)
+            .with_graceful_shutdown(idle.clone().cancelled_owned());
+        let drain = async {
+            stop.cancelled().await;
+            self.draining.store(true, Ordering::Release);
+            let finish = async {
+                while self.streaming() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                // The server ends once it has sent the last responses.
+                idle.cancel();
+                std::future::pending::<()>().await;
+            };
+            let _ = tokio::time::timeout(DRAIN, finish).await;
+        };
+        tokio::select! { result = server => result, _ = drain => Ok(()) }
+    }
+    fn streaming(&self) -> bool {
+        self.directory.lock().is_ok_and(|d| !d.streams.is_empty())
     }
     fn authenticate(
         &self,
@@ -372,6 +408,12 @@ impl Relay {
     }
 }
 
+/// What a draining relay still answers: the calls that keep, or withdraw, the
+/// leases of the streams it lets finish.
+fn serves_leases(path: &str) -> bool {
+    path.starts_with("/v1/revoke/") || path.starts_with("/v1/connect/") && path.ends_with("/renew")
+}
+
 // Initialize on the first request, so embedded Router users receive the same
 // enforcement as serve(), and router construction needs no Tokio context.
 async fn watch_control(
@@ -391,6 +433,9 @@ async fn watch_control(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
+    }
+    if relay.draining.load(Ordering::Acquire) && !serves_leases(req.uri().path()) {
+        return axum::response::IntoResponse::into_response(StatusCode::SERVICE_UNAVAILABLE);
     }
     next.run(req).await
 }

@@ -27,6 +27,17 @@ async fn main() {
         std::process::exit(1);
     }
 }
+/// Cancelled on SIGTERM or Ctrl-C.
+fn terminated() -> std::io::Result<CancellationToken> {
+    let mut term = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    tokio::spawn(async move {
+        tokio::select! { _ = signal::ctrl_c() => {}, _ = term.recv() => {} }
+        stopped.cancel();
+    });
+    Ok(stop)
+}
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -55,14 +66,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("persisted managed relay requires Fleet control configuration".into());
             }
             let listener = TcpListener::bind(&args[1]).await?;
+            let stop = terminated()?;
             if let Some(client) = client {
                 relay.bind_control(&client)?;
                 tokio::select! {
-                    result = relay.clone().serve_with_origins(listener, &origins) => result?,
+                    result = relay.clone().serve_until(listener, &origins, stop) => result?,
                     _ = client.run(relay) => return Err("control synchronization stopped".into()),
                 }
             } else {
-                relay.serve_with_origins(listener, &origins).await?;
+                relay.serve_until(listener, &origins, stop).await?;
             }
         }
         Some("gateway") if args.len() == 2 => {
@@ -76,14 +88,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("connect" | "forward") if args.len() == 4 => {
             // connect|forward URL TARGET_OR_LISTEN GRANT_FILE
-            let stop = CancellationToken::new();
-            let shutdown = stop.clone();
-            tokio::spawn(async move {
-                let mut term =
-                    signal::unix::signal(signal::unix::SignalKind::terminate()).expect("signal");
-                tokio::select! { _ = signal::ctrl_c() => {}, _ = term.recv() => {} }
-                shutdown.cancel();
-            });
+            let stop = terminated()?;
             if args[0] == "forward" {
                 let listener = TcpListener::bind(&args[2]).await?;
                 let token = String::from_utf8(file(&args[3])?)?.trim().to_owned();
