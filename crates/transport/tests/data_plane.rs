@@ -22,7 +22,7 @@ use trusted_contracts::{ExecutionIdentity, PolicyRef, ServiceId};
 use trusted_router_transport::{
     edge,
     grants::{self, Grant, Purpose, Verifier, AUDIENCE},
-    relay::Relay,
+    relay::{Relay, DRAIN},
 };
 
 async fn application() -> (
@@ -1391,6 +1391,203 @@ async fn acceptance(chisel: bool) {
     app_task.abort();
 }
 
+#[tokio::test]
+async fn a_stopping_relay_finishes_admitted_streams_and_refuses_new_work() {
+    tokio::time::timeout(Duration::from_secs(50), drain(false))
+        .await
+        .unwrap();
+}
+
+async fn drain(chisel: bool) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let temp = tempfile::tempdir().unwrap();
+    let private = temp.path().join("key");
+    let public = temp.path().join("pub");
+    assert!(Command::new("openssl")
+        .args(["genpkey", "-algorithm", "ED25519", "-out"])
+        .arg(&private)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("openssl")
+        .args(["pkey", "-in"])
+        .arg(&private)
+        .args(["-pubout", "-out"])
+        .arg(&public)
+        .status()
+        .unwrap()
+        .success());
+    let key = std::fs::read(private).unwrap();
+    let public = std::fs::read(public).unwrap();
+    let (app, app_task, _) = application().await;
+    let start = grants::now();
+    let register = Grant {
+        iss: "drain-test".into(),
+        aud: AUDIENCE.into(),
+        sub: "node".into(),
+        nbf: start,
+        exp: start + 8,
+        purpose: Purpose::Register,
+        http_request: None,
+        access: None,
+        execution: ExecutionIdentity {
+            namespace: "test".into(),
+            workload: "web".into(),
+            allocation_id: "a".into(),
+            lease_id: "l".into(),
+            generation: 1,
+            node_id: "node".into(),
+        },
+        service: ServiceId {
+            namespace: "test".into(),
+            workload: "web".into(),
+            service: "http".into(),
+        },
+        policy: PolicyRef {
+            issuer: "drain-test".into(),
+            policy_id: "policy".into(),
+            version: 1,
+            sha256: "ab".repeat(32),
+        },
+    };
+    let route = register.route_id();
+    let access = grants::sign(
+        &key,
+        &Grant {
+            purpose: Purpose::Access,
+            sub: "user".into(),
+            exp: start + 60,
+            ..register.clone()
+        },
+    )
+    .unwrap();
+    let http = reqwest::Client::new();
+    // The second round leaves a stream open: only the limit ends that drain.
+    for (round, finishes) in [(0, true), (1, false)] {
+        let mut register = register.clone();
+        register.exp = grants::now() + 8;
+        let token = grants::sign(&key, &register).unwrap();
+        let relay = Relay::new(
+            Verifier::new(&public, "drain-test".into()).unwrap(),
+            &temp.path().join(format!("routes-{round}.db")),
+        )
+        .unwrap();
+        upstream(&relay, chisel).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop_relay = CancellationToken::new();
+        let stopping = stop_relay.clone();
+        let relay_task =
+            tokio::spawn(async move { relay.serve_until(listener, &[], stopping).await });
+        let stop = CancellationToken::new();
+        let (url, worker_token, worker_stop) = (
+            format!("ws://{address}/v1/connect/{route}"),
+            token.clone(),
+            stop.clone(),
+        );
+        let worker =
+            tokio::spawn(
+                async move { connect(chisel, &url, &worker_token, app, worker_stop).await },
+            );
+        let get = |path: &str| {
+            http.get(format!("http://{address}/v1/http/{route}/{path}"))
+                .header("x-trusted-access", &access)
+                .send()
+        };
+        let mut connected = false;
+        for _ in 0..300 {
+            if get("echo").await.unwrap().status().is_success() {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(connected);
+        let mut events = get("events").await.unwrap().bytes_stream();
+        assert!(events.next().await.unwrap().is_ok());
+        let mut request = format!("ws://{address}/v1/http/{route}/ws")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("x-trusted-access", access.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+        let stopped = std::time::Instant::now();
+        stop_relay.cancel();
+        for _ in 0..100 {
+            if get("echo").await.unwrap().status() == StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for path in [
+            "http/ROUTE/echo",
+            "ready/ROUTE",
+            "connect/ROUTE",
+            "tunnel/ROUTE",
+        ] {
+            let path = path.replace("ROUTE", &route);
+            let status = http
+                .get(format!("http://{address}/v1/{path}"))
+                .header("x-trusted-access", &access)
+                .bearer_auth(&access)
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+        // Renewal still works, and carries the streams past the first lease.
+        register.exp = grants::now() + 40;
+        assert_eq!(
+            http.post(format!("http://{address}/v1/connect/{route}/renew"))
+                .bearer_auth(grants::sign(&key, &register).unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        if finishes {
+            while stopped.elapsed() < Duration::from_secs(9) {
+                assert!(events.next().await.unwrap().is_ok());
+            }
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                "draining".into(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                ws.next().await.unwrap().unwrap().into_text().unwrap(),
+                "draining"
+            );
+            assert!(!relay_task.is_finished());
+            ws.close(None).await.unwrap();
+            drop(events);
+            drop(ws);
+            tokio::time::timeout(Duration::from_secs(5), relay_task)
+                .await
+                .expect("an idle relay stops at once")
+                .unwrap()
+                .unwrap();
+        } else {
+            let reader =
+                tokio::spawn(async move { while let Some(Ok(_)) = events.next().await {} });
+            relay_task.await.unwrap().unwrap();
+            let waited = stopped.elapsed();
+            assert!(
+                waited >= DRAIN && waited < DRAIN + Duration::from_secs(3),
+                "{waited:?}"
+            );
+            reader.abort();
+        }
+        stop.cancel();
+        let _ = worker.await;
+    }
+    app_task.abort();
+}
+
 async fn upstream(relay: &Arc<Relay>, enabled: bool) {
     if enabled {
         let binary = std::env::var_os("TRUSTED_ROUTER_TUNNEL_BINARY").expect("build pinned helper");
@@ -1423,6 +1620,13 @@ async fn connect(
 #[ignore = "requires pinned Chisel helper"]
 async fn upstream_chisel_data_plane() {
     tokio::time::timeout(Duration::from_secs(60), acceptance(true))
+        .await
+        .unwrap();
+}
+#[tokio::test]
+#[ignore = "requires pinned Chisel helper"]
+async fn upstream_chisel_drain() {
+    tokio::time::timeout(Duration::from_secs(60), drain(true))
         .await
         .unwrap();
 }
