@@ -24,7 +24,8 @@ database and these settings:
   each member has applied, and answers with the member's name. A named relay refuses an
   answer without it: a Fleet that knows no members would take a revocation that one relay
   applied as applied by both.
-- `TRUSTED_ROUTER_PEER`: the other relay's loopback address. A caller's request for a
+- `TRUSTED_ROUTER_PEER`: the other relay's loopback address. Each needs its own, such as
+  127.0.0.1 and 127.0.0.2: they open private listeners there. A caller's request for a
   route without a tunnel here goes there, once, before its body is read, and so does
   every new one while this relay stops. The peer verifies it like any other. A
   revocation sent to one relay is applied by both, or fails.

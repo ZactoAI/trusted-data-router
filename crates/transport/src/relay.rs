@@ -17,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -143,6 +143,8 @@ pub struct Relay {
     draining: AtomicBool,
     drain: OnceLock<Duration>,
     peer: OnceLock<SocketAddr>,
+    /// Where it listens, and opens its private listeners, when that is a loopback address.
+    address: OnceLock<IpAddr>,
     /// Exchanges handed to the peer that are still open.
     passing: AtomicUsize,
     chisel: Mutex<Option<Arc<crate::chisel::Broker>>>,
@@ -183,6 +185,7 @@ impl Relay {
             draining: AtomicBool::new(false),
             drain: OnceLock::new(),
             peer: OnceLock::new(),
+            address: OnceLock::new(),
             passing: AtomicUsize::new(0),
             chisel: Mutex::new(None),
             chisel_access: Mutex::new(HashMap::new()),
@@ -328,6 +331,17 @@ impl Relay {
                 "TLS proxy must reach a loopback listener",
             ));
         }
+        let address = listener.local_addr()?.ip();
+        // `reverse_ports` can't keep the peer from taking a port a dying tunnel gave up.
+        if self.peer.get().is_some_and(|peer| peer.ip() == address) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "two relays need a loopback address each",
+            ));
+        }
+        if address.is_loopback() {
+            let _ = self.address.set(address);
+        }
         let idle = CancellationToken::new();
         let server = axum::serve(listener, browser_router(self.clone().router(), origins)?)
             .with_graceful_shutdown(idle.clone().cancelled_owned());
@@ -345,6 +359,10 @@ impl Relay {
             let _ = tokio::time::timeout(*self.drain.get().unwrap_or(&DRAIN), finish).await;
         };
         tokio::select! { result = server => result, _ = drain => Ok(()) }
+    }
+    fn private_listener(&self) -> SocketAddr {
+        let address = self.address.get().copied();
+        (address.unwrap_or(Ipv4Addr::LOCALHOST.into()), 0).into()
     }
     pub fn set_drain(&self, limit: Duration) -> crate::Result<()> {
         self.drain

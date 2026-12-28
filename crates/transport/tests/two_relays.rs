@@ -129,7 +129,7 @@ impl Pair {
         let route = grant.route_id();
         let listeners = [
             TcpListener::bind("127.0.0.1:0").await.unwrap(),
-            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            TcpListener::bind("127.0.0.2:0").await.unwrap(),
         ];
         let addresses = [0, 1].map(|i: usize| listeners[i].local_addr().unwrap());
         let mut sides = Vec::new();
@@ -350,6 +350,18 @@ async fn a_request_is_handed_over_once_and_only_when_it_may_be() {
     pair.b.task.abort();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(pair.echo(&pair.a).await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Ports one relay gives up must not come back as the other's.
+#[tokio::test]
+async fn the_two_need_an_address_each() {
+    let pair = Pair::start(false, [false, false]).await;
+    let public = std::fs::read(pair._dir.path().join("pub")).unwrap();
+    let verifier = Verifier::new(&public, "pair".into()).unwrap();
+    let relay = Relay::new(verifier, &pair._dir.path().join("third.db")).unwrap();
+    relay.set_peer(pair.a.address).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert!(relay.serve(listener).await.is_err());
 }
 
 #[tokio::test]

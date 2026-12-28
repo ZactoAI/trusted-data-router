@@ -21,7 +21,7 @@ impl Drop for Passing {
 }
 
 impl Relay {
-    /// The other relay's plaintext listener, on this host's loopback.
+    /// The other relay's plaintext listener: a loopback address that is not this one's.
     pub fn set_peer(&self, address: SocketAddr) -> crate::Result<()> {
         self.peer
             .set(loopback(address)?)

@@ -35,7 +35,7 @@ pub(super) async fn enroll(State(relay): State<Arc<Relay>>, req: Request) -> Htt
     let access = relay.track_access(&grant, &node)?;
     let broker = relay.chisel_broker()?;
     let stopped = broker.stopped();
-    let mut listener = TcpListener::bind("127.0.0.1:0")
+    let mut listener = TcpListener::bind(relay.private_listener())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let target = listener
