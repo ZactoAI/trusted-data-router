@@ -1,15 +1,16 @@
 # Two relays behind one front proxy: upgrade.sh replaces one while the other serves.
-# The three share the front's network namespace, so plaintext stays on its loopback.
+# The three share the network of `net`, so plaintext stays on its loopback, and each can
+# crash or be replaced without taking the network from the others.
 name: trusted-data-router
 x-relay: &relay
   image: ${TRUSTED_ROUTER_IMAGE:?Set an immutable GHCR image tag or digest}
   user: ${TRUSTED_ROUTER_UID:-10001}:${TRUSTED_ROUTER_GID:-10001}
-  network_mode: service:front
-  # It may start before the front is healthy: the front needs a relay to be.
-  depends_on: {front: {condition: service_started, restart: true}}
+  network_mode: service:net
+  depends_on: {net: {condition: service_started, restart: true}}
   restart: unless-stopped
-  # Longer than TRUSTED_ROUTER_DRAIN_SECONDS.
-  stop_grace_period: 3660s
+  # Only upgrade.sh waits for TRUSTED_ROUTER_DRAIN_SECONDS: with both relays stopping,
+  # as for a restart of the host, nothing serves meanwhile.
+  stop_grace_period: 35s
   init: true
   read_only: true
   cap_drop: [ALL]
@@ -38,8 +39,20 @@ x-health: &health
   start_period: 30s
   start_interval: 1s
 services:
+  net:
+    image: nginx:1.28-alpine
+    entrypoint: [sleep, infinity]
+    init: true
+    user: ${TRUSTED_ROUTER_UID:-10001}:${TRUSTED_ROUTER_GID:-10001}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ['${TRUSTED_ROUTER_BIND:-0.0.0.0}:${TRUSTED_ROUTER_PORT:-443}:8443']
   front:
     image: nginx:1.28-alpine
+    network_mode: service:net
+    depends_on: {net: {condition: service_started, restart: true}}
     user: ${TRUSTED_ROUTER_UID:-10001}:${TRUSTED_ROUTER_GID:-10001}
     restart: unless-stopped
     read_only: true
@@ -49,7 +62,6 @@ services:
     ulimits:
       nofile: {soft: 65536, hard: 65536}
     entrypoint: [nginx, -g, 'daemon off;']
-    ports: ['${TRUSTED_ROUTER_BIND:-0.0.0.0}:${TRUSTED_ROUTER_PORT:-443}:8443']
     volumes:
       - type: bind
         source: ./nginx.conf
@@ -76,7 +88,7 @@ services:
     environment:
       <<: *environment
       TRUSTED_ROUTER_MEMBER: a
-      TRUSTED_ROUTER_PEER: 127.0.0.1:7801
+      TRUSTED_ROUTER_PEER: 127.0.0.2:7800
     volumes:
       - *config
       - type: bind
@@ -88,7 +100,7 @@ services:
       <<: *health
   relay-b:
     <<: *relay
-    command: [relay, '127.0.0.1:7801', /var/lib/router/relay.sqlite, /etc/router/grant-public.pem, '${TRUSTED_ROUTER_ISSUER:?Set the enrolled grant issuer}']
+    command: [relay, '127.0.0.2:7800', /var/lib/router/relay.sqlite, /etc/router/grant-public.pem, '${TRUSTED_ROUTER_ISSUER:?Set the enrolled grant issuer}']
     environment:
       <<: *environment
       TRUSTED_ROUTER_MEMBER: b
@@ -100,5 +112,5 @@ services:
         target: /var/lib/router
         bind: {create_host_path: false}
     healthcheck:
-      test: [CMD, curl, -fsS, --max-time, '2', 'http://127.0.0.1:7801/healthz']
+      test: [CMD, curl, -fsS, --max-time, '2', 'http://127.0.0.2:7800/healthz']
       <<: *health

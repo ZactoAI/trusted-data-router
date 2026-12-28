@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -119,9 +120,9 @@ class PairTest(unittest.TestCase):
             run("docker", "rmi", "-f", *(f"{name}:{tag}" for tag in ("old", "new", "broken")))
         use("old")
         self.addCleanup(clean)
-        run(*compose, "up", "-d", "front")
-        front = run(*compose, "ps", "-q", "front").strip()
-        run("docker", "run", "-d", "--name", f"{name}-fleet", "--network", f"container:{front}", "python:3.12-slim",
+        run(*compose, "up", "-d", "net")
+        net = run(*compose, "ps", "-q", "net").strip()
+        run("docker", "run", "-d", "--name", f"{name}-fleet", "--network", f"container:{net}", "python:3.12-slim",
             "python", "-c", FLEET)
         run(*compose, "up", "-d", "--wait")
         app = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Application)
@@ -134,15 +135,24 @@ class PairTest(unittest.TestCase):
                  "service": {"namespace": "n", "workload": "w", "service": "http"},
                  "policy": {"issuer": "pair", "policy_id": "p", "version": 1, "sha256": "ab" * 32}}
         sign = lambda **k: run(binary, "sign", root / "key", input=json.dumps({**grant, **k})).strip()
-        (root / "register").write_text(sign())
-        (root / "register").chmod(0o600)
         access = sign(purpose="access", sub="user")
-        identity = json.dumps([grant["iss"], grant["execution"], grant["service"]], separators=(",", ":"))
-        route = hashlib.sha256(identity.encode()).hexdigest()  # as Grant::route_id
-        for relay in "ab":
-            processes.append(subprocess.Popen(
-                [binary, "connect", f"wss://localhost:{port}/relay/{relay}/v1/connect/{route}", f"127.0.0.1:{app.server_port}",
-                 root / "register"], env={**os.environ, "SSL_CERT_FILE": str(root / "tls/fullchain.pem")}))
+
+        def node(service):
+            """Its tunnels to both relays, and its route."""
+            service = {**grant["service"], "service": service}
+            identity = json.dumps([grant["iss"], grant["execution"], service], separators=(",", ":"))
+            route = hashlib.sha256(identity.encode()).hexdigest()  # as Grant::route_id
+            token = root / f"register-{service['service']}"
+            token.write_text(sign(service=service))
+            token.chmod(0o600)
+            started = [subprocess.Popen(
+                [binary, "connect", f"wss://localhost:{port}/relay/{relay}/v1/connect/{route}", f"127.0.0.1:{app.server_port}", token],
+                env={**os.environ, "SSL_CERT_FILE": str(root / "tls/fullchain.pem")}) for relay in "ab"]
+            processes.extend(started)
+            return route, started
+
+        route, _ = node("http")
+        _, deleted = node("deleted")
         tls = ssl.create_default_context(cafile=root / "tls/fullchain.pem")
 
         def ask(data=None, method=None):
@@ -157,12 +167,12 @@ class PairTest(unittest.TestCase):
 
         def tunnels(relay):
             status = subprocess.run([*map(str, compose), "exec", "-T", f"relay-{relay}", "curl", "-fsS",
-                                     f"http://127.0.0.1:{7800 + 'ab'.index(relay)}/statusz"], capture_output=True, text=True)
+                                     f"http://127.0.0.{'ab'.index(relay) + 1}:7800/statusz"], capture_output=True, text=True)
             return json.loads(status.stdout or "{}").get("tunnels")
 
         deadline = time.monotonic() + 60
-        while [tunnels("a"), tunnels("b")] != [1, 1]:
-            self.assertLess(time.monotonic(), deadline, "the node has a tunnel to each relay")
+        while [tunnels("a"), tunnels("b")] != [2, 2]:
+            self.assertLess(time.monotonic(), deadline, "each application has a tunnel to each relay")
             time.sleep(.5)
         with self.assertRaises(urllib.error.HTTPError) as hidden:
             urllib.request.urlopen(f"https://localhost:{port}/statusz", context=tls)
@@ -195,34 +205,64 @@ class PairTest(unittest.TestCase):
         readers = [threading.Thread(target=reader, args=(i,)) for i in range(4)]
         for thread in callers + readers:
             thread.start()
-        upgrade = lambda: subprocess.Popen(["bash", str(ROOT / "deploy/pair/upgrade.sh"), str(env_file)], text=True,
-                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        versions = lambda: [run("docker", "inspect", "-f", '{{index .Config.Labels "version"}}',
-                                run(*compose, "ps", "-aq", f"relay-{r}").strip()).strip() for r in "ab"]
+
+        def upgrade():
+            return subprocess.Popen(["bash", str(ROOT / "deploy/pair/upgrade.sh"), str(env_file)], text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, "TUNNEL_WAIT": "30"})
+
+        def finish(process, succeeds):
+            output = process.communicate(timeout=120)[0]
+            self.assertEqual(process.returncode == 0, succeeds, output)
+            return output
+
+        def relays(what):
+            return [run("docker", "inspect", "-f", what, run(*compose, "ps", "-aq", f"relay-{r}").strip()).strip() for r in "ab"]
+        version, start = '{{index .Config.Labels "version"}}', "{{.State.StartedAt}}"
+        served = root / "front/relays.conf"
         try:
             use("new")
             process = upgrade()
-            time.sleep(12)  # relay a waits for its streams, which go on
+            time.sleep(8)  # relay a waits for its streams, which go on
             self.assertIsNone(process.poll())
             before = list(read)
+            for tunnel in deleted:  # an application that goes meanwhile is not waited for
+                tunnel.terminate()
+                tunnel.wait(timeout=20)
             time.sleep(1)
             self.assertTrue(all(b > a for a, b in zip(before, read)), (before, read))
             self.assertEqual((failed, broken), ([], []))
             app.quiet.set()  # they end by themselves, and the upgrade goes on
-            output = process.communicate(timeout=120)[0]
-            self.assertEqual(process.returncode, 0, output)
-            self.assertEqual(versions(), ["new", "new"])
+            output = finish(process, True)
+            self.assertEqual(relays(version), ["new", "new"])
+            # An upgrade that was interrupted left relay b out; the next one takes it back.
+            both, started = served.read_text(), relays(start)
+            served.write_text(both.replace("127.0.0.2:7800 max_fails=0", "127.0.0.2:7800 max_fails=0 down"))
+            finish(upgrade(), True)
+            self.assertEqual((served.read_text(), relays(start)), (both, started))
             use("broken")
-            process = upgrade()
-            output += process.communicate(timeout=120)[0]
-            self.assertNotEqual(process.returncode, 0, output)
-            self.assertEqual(versions(), ["new", "new"], output)
+            served.parent.chmod(0o500)  # nothing is stopped that the front can't leave out
+            finish(upgrade(), False)
+            self.assertEqual(relays(start), started)
+            served.parent.chmod(0o700)
+            output += finish(upgrade(), False)
+            self.assertEqual((relays(version), served.read_text()), (["new", "new"], both), output)
         finally:
             done.set()
             app.quiet.set()
             for thread in callers + readers:
                 thread.join(timeout=20)
         self.assertEqual((failed, broken), ([], []))
+        # The front crashes: Docker starts it again, on the network the relays are on.
+        front = run(*compose, "ps", "-q", "front").strip()
+        os.kill(int(run("docker", "inspect", "-f", "{{.State.Pid}}", front)), signal.SIGKILL)
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                self.assertEqual(ask(b"back").read(), b"back")
+                break
+            except (AssertionError, OSError) as error:
+                self.assertLess(time.monotonic(), deadline, error)
+                time.sleep(.5)
         print(f"\n{output}{asked[0]} requests, none failed, longest {longest[0]:.2f} s")
 
 
