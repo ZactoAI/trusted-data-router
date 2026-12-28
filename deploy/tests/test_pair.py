@@ -137,8 +137,8 @@ class PairTest(unittest.TestCase):
         sign = lambda **k: run(binary, "sign", root / "key", input=json.dumps({**grant, **k})).strip()
         access = sign(purpose="access", sub="user")
 
-        def node(service):
-            """Its tunnels to both relays, and its route."""
+        def node(service, relays=("/relay/a", "/relay/b")):
+            """Its route, and its tunnel to each of `relays`."""
             service = {**grant["service"], "service": service}
             identity = json.dumps([grant["iss"], grant["execution"], service], separators=(",", ":"))
             route = hashlib.sha256(identity.encode()).hexdigest()  # as Grant::route_id
@@ -146,8 +146,8 @@ class PairTest(unittest.TestCase):
             token.write_text(sign(service=service))
             token.chmod(0o600)
             started = [subprocess.Popen(
-                [binary, "connect", f"wss://localhost:{port}/relay/{relay}/v1/connect/{route}", f"127.0.0.1:{app.server_port}", token],
-                env={**os.environ, "SSL_CERT_FILE": str(root / "tls/fullchain.pem")}) for relay in "ab"]
+                [binary, "connect", f"wss://localhost:{port}{relay}/v1/connect/{route}", f"127.0.0.1:{app.server_port}", token],
+                env={**os.environ, "SSL_CERT_FILE": str(root / "tls/fullchain.pem")}) for relay in relays]
             processes.extend(started)
             return route, started
 
@@ -173,6 +173,20 @@ class PairTest(unittest.TestCase):
         deadline = time.monotonic() + 60
         while [tunnels("a"), tunnels("b")] != [2, 2]:
             self.assertLess(time.monotonic(), deadline, "each application has a tunnel to each relay")
+            time.sleep(.5)
+        # A node that names no relays keeps to relay a, with every renewal.
+        unnamed, connected = node("unnamed", [""])
+        while tunnels("a") != 3:
+            self.assertLess(time.monotonic(), deadline, "the node has a tunnel to relay a")
+            time.sleep(.5)
+        renewal = urllib.request.Request(f"https://localhost:{port}/v1/connect/{unnamed}/renew", method="POST",
+                                         headers={"authorization": f"Bearer {(root / 'register-unnamed').read_text()}"})
+        for _ in range(10):
+            self.assertEqual(urllib.request.urlopen(renewal, timeout=10, context=tls).status, 204)
+        self.assertEqual(tunnels("b"), 2)
+        connected[0].terminate()
+        while tunnels("a") != 2:
+            self.assertLess(time.monotonic(), deadline, "its tunnel is gone")
             time.sleep(.5)
         with self.assertRaises(urllib.error.HTTPError) as hidden:
             urllib.request.urlopen(f"https://localhost:{port}/statusz", context=tls)
@@ -255,14 +269,22 @@ class PairTest(unittest.TestCase):
         # The front crashes: Docker starts it again, on the network the relays are on.
         front = run(*compose, "ps", "-q", "front").strip()
         os.kill(int(run("docker", "inspect", "-f", "{{.State.Pid}}", front)), signal.SIGKILL)
-        deadline = time.monotonic() + 60
-        while True:
-            try:
-                self.assertEqual(ask(b"back").read(), b"back")
-                break
-            except (AssertionError, OSError) as error:
-                self.assertLess(time.monotonic(), deadline, error)
-                time.sleep(.5)
+
+        def back():
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    return self.assertEqual(ask(b"back").read(), b"back")
+                except (AssertionError, OSError) as error:
+                    states = run("docker", "ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}} {{.Status}}")
+                    self.assertLess(time.monotonic(), deadline, f"{error}\n{states}")
+                    time.sleep(.5)
+        back()
+        # So does everything after a restart of the host, in whatever order Docker starts it.
+        for _ in range(int(os.environ.get("TRUSTED_ROUTER_DOCKER_RESTARTS", 0))):
+            run("sudo", "systemctl", "restart", "docker")
+            run("docker", "start", f"{name}-fleet")
+            back()
         print(f"\n{output}{asked[0]} requests, none failed, longest {longest[0]:.2f} s")
 
 
