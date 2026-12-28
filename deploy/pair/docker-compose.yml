@@ -1,0 +1,116 @@
+# Two relays behind one front proxy: upgrade.sh replaces one while the other serves.
+# The three share the network of `net`, so plaintext stays on its loopback, and each can
+# crash or be replaced without taking the network from the others.
+name: trusted-data-router
+x-relay: &relay
+  image: ${TRUSTED_ROUTER_IMAGE:?Set an immutable GHCR image tag or digest}
+  user: ${TRUSTED_ROUTER_UID:-10001}:${TRUSTED_ROUTER_GID:-10001}
+  network_mode: service:net
+  depends_on: {net: {condition: service_started, restart: true}}
+  restart: unless-stopped
+  # Only upgrade.sh waits for TRUSTED_ROUTER_DRAIN_SECONDS: with both relays stopping,
+  # as for a restart of the host, nothing serves meanwhile.
+  stop_grace_period: 35s
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+  ulimits:
+    nofile: {soft: 65536, hard: 65536}
+x-environment: &environment
+  TRUSTED_ROUTER_TUNNEL_BINARY: /usr/local/bin/trusted-router-tunnel
+  TRUSTED_ROUTER_FLEET_URL: ${TRUSTED_ROUTER_FLEET_URL:?Set the Fleet HTTPS origin}
+  TRUSTED_ROUTER_ID: ${TRUSTED_ROUTER_ID:?Set the enrolled router ID}
+  TRUSTED_ROUTER_TOKEN_FILE: /etc/router/router-sync.token
+  TRUSTED_ROUTER_FLEET_CA_FILE: ${TRUSTED_ROUTER_FLEET_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+  TRUSTED_ROUTER_ORIGINS: ${TRUSTED_ROUTER_ORIGINS:-}
+  TRUSTED_ROUTER_DRAIN_SECONDS: "3600"
+x-config: &config
+  type: bind
+  source: ${TRUSTED_ROUTER_CONFIG:?Set an existing private config directory}
+  target: /etc/router
+  read_only: true
+  bind: {create_host_path: false}
+x-health: &health
+  interval: 15s
+  timeout: 3s
+  retries: 3
+  start_period: 30s
+  start_interval: 1s
+services:
+  net:
+    image: nginx:1.28-alpine
+    entrypoint: [sleep, infinity]
+    init: true
+    user: ${TRUSTED_ROUTER_UID:-10001}:${TRUSTED_ROUTER_GID:-10001}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ['${TRUSTED_ROUTER_BIND:-0.0.0.0}:${TRUSTED_ROUTER_PORT:-443}:8443']
+  front:
+    image: nginx:1.28-alpine
+    network_mode: service:net
+    depends_on: {net: {condition: service_started, restart: true}}
+    user: ${TRUSTED_ROUTER_UID:-10001}:${TRUSTED_ROUTER_GID:-10001}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    entrypoint: [nginx, -g, 'daemon off;']
+    volumes:
+      - type: bind
+        source: ./nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind: {create_host_path: false}
+      # upgrade.sh writes relays.conf there.
+      - type: bind
+        source: ${TRUSTED_ROUTER_FRONT:?Set the directory that holds relays.conf}
+        target: /etc/nginx/relays
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TRUSTED_ROUTER_TLS:?Set the existing TLS certificate directory}
+        target: /etc/router-tls
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, wget, -q, --spider, --no-check-certificate, 'https://127.0.0.1:8443/healthz']
+      <<: *health
+  relay-a:
+    <<: *relay
+    command: [relay, '127.0.0.1:7800', /var/lib/router/relay.sqlite, /etc/router/grant-public.pem, '${TRUSTED_ROUTER_ISSUER:?Set the enrolled grant issuer}']
+    environment:
+      <<: *environment
+      TRUSTED_ROUTER_MEMBER: a
+      TRUSTED_ROUTER_PEER: 127.0.0.2:7800
+    volumes:
+      - *config
+      - type: bind
+        source: ${TRUSTED_ROUTER_STATE_A:?Set an existing private state directory for relay a}
+        target: /var/lib/router
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, curl, -fsS, --max-time, '2', 'http://127.0.0.1:7800/healthz']
+      <<: *health
+  relay-b:
+    <<: *relay
+    command: [relay, '127.0.0.2:7800', /var/lib/router/relay.sqlite, /etc/router/grant-public.pem, '${TRUSTED_ROUTER_ISSUER:?Set the enrolled grant issuer}']
+    environment:
+      <<: *environment
+      TRUSTED_ROUTER_MEMBER: b
+      TRUSTED_ROUTER_PEER: 127.0.0.1:7800
+    volumes:
+      - *config
+      - type: bind
+        source: ${TRUSTED_ROUTER_STATE_B:?Set an existing private state directory for relay b}
+        target: /var/lib/router
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, curl, -fsS, --max-time, '2', 'http://127.0.0.2:7800/healthz']
+      <<: *health

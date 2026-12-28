@@ -68,3 +68,33 @@ Back up SQLite using its backup API, or stop the project before copying the enti
 state directory. Preserve router identity, cursor, revocations and Fleet's database
 together; never reset relay state to revive older grants. See the control protocol
 for rollback/epoch reconciliation. This deployment does not provide relay HA.
+
+## Two relays
+
+[`pair/`](pair/) runs two relays behind one front proxy, so that one is replaced while
+the other serves. Callers keep one address. A node keeps a tunnel to each relay, at
+`/relay/a/` and `/relay/b/` of that address. It needs a Fleet that keeps a record for
+each relay of a router; under another one the relays refuse to serve.
+
+Set it up like the single relay, with two private state directories
+(`TRUSTED_ROUTER_STATE_A`, `TRUSTED_ROUTER_STATE_B`) and a directory that holds a copy of
+`pair/relays.conf` (`TRUSTED_ROUTER_FRONT`, readable by the configured UID). To upgrade,
+name the new image in the environment file, pull it, and run:
+
+```sh
+deploy/pair/upgrade.sh /private/router.env
+```
+
+For each relay in turn it checks that the other has every tunnel, sends new requests
+there, and stops this one. Open streams have an hour to finish. The new relay takes
+requests once it has as many tunnels as the other; otherwise its previous image is
+started again and the upgrade ends. An interrupted upgrade goes on when run again.
+
+- A relay without a route's tunnel hands the request to the other, so either may get it.
+- When a relay crashes, its open streams end and new requests go to the other.
+- The front is a single process on one host: when it crashes or is replaced, every stream
+  ends, and callers and nodes connect again once it is back.
+- Any other way to stop the project, a restart of the host included, ends open streams
+  within seconds.
+- `curl http://127.0.0.1:7800/statusz` in a relay's container (127.0.0.2 for `b`) counts
+  its tunnels and open streams.

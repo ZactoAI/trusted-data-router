@@ -34,7 +34,7 @@ async fn reserve(relay: &Arc<Relay>) -> std::result::Result<(TcpListener, PortCl
     // Keep rejected listeners bound so the kernel cannot offer them again.
     let mut rejected = Vec::new();
     for _ in 0..16 {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let listener = TcpListener::bind(relay.private_listener())
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let port = listener

@@ -31,6 +31,9 @@ pub struct SyncResponse {
     pub lease_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<crate::authorization::AuthorizationState>,
+    /// The member this answer is for, when the relay named itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -258,6 +261,8 @@ impl Relay {
 pub struct ControlClient {
     pub(crate) authority: String,
     pub(crate) router_id: String,
+    /// Which of the router's relays this is. Fleet keeps what each has applied.
+    member: Option<String>,
     token_file: PathBuf,
     endpoint: reqwest::Url,
     http: reqwest::Client,
@@ -293,10 +298,18 @@ impl ControlClient {
         Ok(Self {
             authority: url.to_string(),
             router_id,
+            member: None,
             token_file,
             endpoint,
             http,
         })
+    }
+    pub fn with_member(mut self, member: String) -> Result<Self> {
+        if !valid_id(&member) {
+            return Err(Error::InvalidContract);
+        }
+        self.member = Some(member);
+        Ok(self)
     }
     pub fn from_env() -> Result<Option<Self>> {
         let names = [
@@ -320,6 +333,9 @@ impl ControlClient {
         if let Some(ca) = crate::control::ca_from_env("TRUSTED_ROUTER_FLEET_CA_FILE")? {
             client.http = crate::control::http_client(Some(&ca))?;
         }
+        if let Ok(member) = std::env::var("TRUSTED_ROUTER_MEMBER") {
+            client = client.with_member(member)?;
+        }
         Ok(Some(client))
     }
     /// A request acknowledges only the prior transaction, never the response
@@ -332,9 +348,11 @@ impl ControlClient {
             return Err(Error::InvalidContract);
         }
         let started = Instant::now();
-        let mut response = self
-            .http
-            .post(self.endpoint.clone())
+        let mut post = self.http.post(self.endpoint.clone());
+        if let Some(member) = &self.member {
+            post = post.header("x-fleet-router-member", member);
+        }
+        let mut response = post
             .bearer_auth(token.trim())
             // Older Fleet versions ignore this header and keep accepting the
             // unchanged JSON request. New Fleet gates default policies on it.
@@ -363,6 +381,11 @@ impl ControlClient {
         }
         let update: SyncResponse =
             serde_json::from_slice(&body).map_err(|_| Error::InvalidContract)?;
+        // A Fleet that does not know members would take one relay's word for both.
+        if update.member != self.member {
+            relay.suspend_control();
+            return Err(Error::InvalidContract);
+        }
         relay.apply_control(self, &request, &update, started).await
     }
     pub async fn run(self, relay: Arc<Relay>) {

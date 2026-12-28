@@ -57,6 +57,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|s| s.trim().to_owned())
                 .collect();
             let relay = Relay::new(verifier, database)?;
+            if let Ok(peer) = env::var("TRUSTED_ROUTER_PEER") {
+                relay.set_peer(peer.parse()?)?;
+            }
+            if let Ok(seconds) = env::var("TRUSTED_ROUTER_DRAIN_SECONDS") {
+                relay.set_drain(Duration::from_secs(seconds.parse()?))?;
+            }
             if let Some(binary) = env::var_os("TRUSTED_ROUTER_TUNNEL_BINARY") {
                 // A helper that fails later is restarted; only startup is fatal.
                 tokio::spawn(relay.clone().supervise_chisel(binary.into()).await?);

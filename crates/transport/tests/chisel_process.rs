@@ -246,8 +246,9 @@ async fn lease_drop_storm_neither_stops_the_broker_nor_retains_authority() {
     .unwrap();
     assert!(!server.stopped().is_cancelled());
     // Every dropped lease's private SSH server is closed by then: removals
-    // are drained before any later authorization.
-    for address in addresses {
+    // are drained before any later authorization. The survivor may have got one
+    // of their ports.
+    for address in addresses.into_iter().filter(|a| *a != survivor.address) {
         assert!(TcpStream::connect(address).await.is_err());
     }
     drop(survivor);

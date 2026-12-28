@@ -145,8 +145,7 @@ async fn start_chisel(
         || !endpoint.username().is_empty()
         || endpoint.password().is_some()
         || !(endpoint.scheme() == "wss"
-            || endpoint.scheme() == "ws"
-                && matches!(endpoint.host_str(), Some("127.0.0.1" | "[::1]")))
+            || endpoint.scheme() == "ws" && endpoint.host_str().is_some_and(numeric_loopback))
     {
         return Err(Error::InvalidContract);
     }
@@ -227,6 +226,12 @@ async fn start_chisel(
     }
 }
 
+fn numeric_loopback(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn dial(
     url: &str,
     token: &str,
@@ -236,7 +241,7 @@ async fn dial(
         .map_err(|_| Error::InvalidContract)?;
     let uri = req.uri();
     if uri.scheme_str() != Some("wss")
-        && !(uri.scheme_str() == Some("ws") && matches!(uri.host(), Some("127.0.0.1" | "[::1]")))
+        && !(uri.scheme_str() == Some("ws") && uri.host().is_some_and(numeric_loopback))
     {
         return Err(Error::InvalidContract);
     }

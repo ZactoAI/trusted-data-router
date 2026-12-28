@@ -17,11 +17,11 @@ use hyper_util::rt::TokioIo;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -40,8 +40,10 @@ use tokio_util::{
 
 mod chisel;
 mod chisel_access;
+mod peer;
 
-/// How long a stopping relay lets the streams it admitted finish.
+/// How long a stopping relay lets the streams it admitted finish, unless
+/// [`Relay::set_drain`] says otherwise.
 pub const DRAIN: Duration = Duration::from_secs(30);
 
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -65,6 +67,15 @@ pub(crate) struct Session {
     slots: Arc<Semaphore>,
 }
 impl Session {
+    /// Whether a stream can be opened to the node now.
+    fn connected(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && self.expires_at.load(Ordering::Acquire) > grants::now()
+            && match &self.backend {
+                Backend::Yamux(sender) => !sender.is_closed(),
+                Backend::Chisel(connection) => connection.ready.load(Ordering::Acquire),
+            }
+    }
     async fn expired(&self) {
         loop {
             let changed = self.renewed.notified();
@@ -130,6 +141,12 @@ pub struct Relay {
     serial: AtomicU64,
     watchdog_started: AtomicBool,
     draining: AtomicBool,
+    drain: OnceLock<Duration>,
+    peer: OnceLock<SocketAddr>,
+    /// Where it listens, and opens its private listeners, when that is a loopback address.
+    address: OnceLock<IpAddr>,
+    /// Exchanges handed to the peer that are still open.
+    passing: AtomicUsize,
     chisel: Mutex<Option<Arc<crate::chisel::Broker>>>,
     chisel_access: Mutex<HashMap<String, Arc<chisel_access::ClientSession>>>,
     // Reverse loopback ports still referenced by a live Chisel session.
@@ -166,6 +183,10 @@ impl Relay {
             serial: AtomicU64::new(1),
             watchdog_started: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            drain: OnceLock::new(),
+            peer: OnceLock::new(),
+            address: OnceLock::new(),
+            passing: AtomicUsize::new(0),
             chisel: Mutex::new(None),
             chisel_access: Mutex::new(HashMap::new()),
             reverse_ports: Mutex::new(HashSet::new()),
@@ -254,6 +275,8 @@ impl Relay {
             // Process liveness only; route readiness and authorization remain
             // checked by their authenticated endpoints and Fleet control lease.
             .route("/healthz", get(|| async { StatusCode::OK }))
+            // For the host's operator: the TLS proxy does not pass it on.
+            .route("/statusz", get(status))
             .route("/v1/connect/{route}", get(connect))
             .route("/v1/connect/{route}/renew", post(renew))
             .route("/v1/connect/{route}/chisel", post(chisel::enroll))
@@ -276,6 +299,10 @@ impl Relay {
                 self.clone(),
                 watch_control,
             ))
+            .layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                peer::hand_over,
+            ))
             .with_state(self)
     }
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
@@ -291,7 +318,8 @@ impl Relay {
     }
     /// Serve until `stop`, then drain: answer 503 to new work, which is safe to
     /// retry since it reached no node, and let admitted streams finish for up to
-    /// [`DRAIN`]. Nodes stay connected, and renew their leases, until then.
+    /// [`DRAIN`]. Nodes stay connected, and renew their leases, until then. A relay
+    /// with a peer hands new work to it instead.
     pub async fn serve_until(
         self: Arc<Self>,
         listener: TcpListener,
@@ -302,6 +330,17 @@ impl Relay {
             return Err(std::io::Error::other(
                 "TLS proxy must reach a loopback listener",
             ));
+        }
+        let address = listener.local_addr()?.ip();
+        // `reverse_ports` can't keep the peer from taking a port a dying tunnel gave up.
+        if self.peer.get().is_some_and(|peer| peer.ip() == address) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "two relays need a loopback address each",
+            ));
+        }
+        if address.is_loopback() {
+            let _ = self.address.set(address);
         }
         let idle = CancellationToken::new();
         let server = axum::serve(listener, browser_router(self.clone().router(), origins)?)
@@ -317,12 +356,22 @@ impl Relay {
                 idle.cancel();
                 std::future::pending::<()>().await;
             };
-            let _ = tokio::time::timeout(DRAIN, finish).await;
+            let _ = tokio::time::timeout(*self.drain.get().unwrap_or(&DRAIN), finish).await;
         };
         tokio::select! { result = server => result, _ = drain => Ok(()) }
     }
+    fn private_listener(&self) -> SocketAddr {
+        let address = self.address.get().copied();
+        (address.unwrap_or(Ipv4Addr::LOCALHOST.into()), 0).into()
+    }
+    pub fn set_drain(&self, limit: Duration) -> crate::Result<()> {
+        self.drain
+            .set(limit)
+            .map_err(|_| crate::Error::InvalidContract)
+    }
     fn streaming(&self) -> bool {
-        self.directory.lock().is_ok_and(|d| !d.streams.is_empty())
+        self.passing.load(Ordering::Acquire) > 0
+            || self.directory.lock().is_ok_and(|d| !d.streams.is_empty())
     }
     fn authenticate(
         &self,
@@ -411,7 +460,9 @@ impl Relay {
 /// What a draining relay still answers: the calls that keep, or withdraw, the
 /// leases of the streams it lets finish.
 fn serves_leases(path: &str) -> bool {
-    path.starts_with("/v1/revoke/") || path.starts_with("/v1/connect/") && path.ends_with("/renew")
+    path == "/statusz"
+        || path.starts_with("/v1/revoke/")
+        || path.starts_with("/v1/connect/") && path.ends_with("/renew")
 }
 
 // Initialize on the first request, so embedded Router users receive the same
@@ -736,10 +787,7 @@ async fn ready(State(relay): State<Arc<Relay>>, req: Request) -> HttpResult {
         .authenticate(&req, Purpose::Access)
         .or_else(|_| relay.authenticate(&req, Purpose::Probe))?;
     let session = relay.session(&grant)?;
-    if match &session.backend {
-        Backend::Yamux(sender) => sender.is_closed(),
-        Backend::Chisel(connection) => !connection.ready.load(Ordering::Acquire),
-    } {
+    if !session.connected() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Response::builder()
@@ -776,6 +824,23 @@ async fn tunnel(State(relay): State<Arc<Relay>>, mut req: Request) -> HttpResult
     Ok(response)
 }
 
+/// How many tunnels are up and how many streams are open, for whoever upgrades it.
+async fn status(State(relay): State<Arc<Relay>>) -> HttpResult {
+    let directory = relay
+        .directory
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let body = serde_json::json!({
+        "tunnels": directory.sessions.values().filter(|s| s.connected()).count(),
+        "streams": directory.streams.len() + relay.passing.load(Ordering::Acquire),
+        "draining": relay.draining.load(Ordering::Acquire),
+    });
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 async fn revoke(State(relay): State<Arc<Relay>>, req: Request) -> HttpResult {
     let grant = relay.authenticate(&req, Purpose::Revoke)?;
     let route = grant.route_id();
@@ -796,6 +861,7 @@ async fn revoke(State(relay): State<Arc<Relay>>, req: Request) -> HttpResult {
         })
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    peer::revoke(&relay, req).await?;
     Ok(Response::builder().status(204).body(Body::empty()).unwrap())
 }
 
@@ -818,7 +884,6 @@ fn strip_hop(headers: &mut HeaderMap, websocket: bool) {
         "te",
         "trailer",
         "transfer-encoding",
-        "x-trusted-access",
     ] {
         headers.remove(key);
     }
@@ -862,47 +927,69 @@ async fn http_proxy(State(relay): State<Arc<Relay>>, mut req: Request) -> HttpRe
     // Reject invalid request bindings before opening a stream to the node.
     let session = relay.session(&grant)?;
     let access = relay.track_access(&grant, &session)?;
-    let slot = Arc::new(
-        session
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?,
-    );
+    let slot = session
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let stream = open(&session).await?;
     strip_hop(req.headers_mut(), websocket);
+    req.headers_mut().remove("x-trusted-access");
     // A local shim ingress verifies the exact signed execution before injecting
     // native app credentials. Never trust the client's copy of this header.
     req.headers_mut().insert("x-trusted-route", capability);
     req.headers_mut()
         .insert("host", "localhost".parse().unwrap());
+    let cancel = access.cancel.clone();
+    let mut response = exchange(
+        stream,
+        req,
+        client_upgrade,
+        cancel,
+        grant.exp,
+        Arc::new((access, slot)),
+    )
+    .await?;
+    response.headers_mut().remove("x-trusted-access");
+    Ok(response)
+}
+
+/// Sends a request over `stream` and returns its response, or joins the two ends when
+/// both upgrade. It ends with `cancel` or at `exp`, and holds `keep` until then.
+async fn exchange<K: Send + Sync + 'static>(
+    stream: Stream,
+    req: Request,
+    client_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    cancel: CancellationToken,
+    exp: u64,
+    keep: Arc<K>,
+) -> HttpResult {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let cancellation = access.cancel.clone();
-    let connection_access = access.clone();
-    let connection_slot = slot.clone();
+    let cancellation = cancel.clone();
+    let connection_keep = keep.clone();
     tokio::spawn(async move {
-        let _slot = connection_slot;
-        let _access = connection_access;
-        tokio::select! { _ = connection.with_upgrades() => {}, _ = cancellation.cancelled() => {}, _ = expires(grant.exp) => {} }
+        let _keep = connection_keep;
+        tokio::select! { _ = connection.with_upgrades() => {}, _ = cancellation.cancelled() => {}, _ = expires(exp) => {} }
     });
     // Uploads, inference and remote exec can legitimately exceed 30 seconds.
     // Their signed access lifetime bounds the wait; revocation also applies
     // before response headers arrive, not only to a streaming response body.
     let mut response = tokio::select! {
         biased;
-        _ = access.cancel.cancelled() => return Err(StatusCode::FORBIDDEN),
-        _ = expires(grant.exp) => return Err(StatusCode::GATEWAY_TIMEOUT),
+        _ = cancel.cancelled() => return Err(StatusCode::FORBIDDEN),
+        _ = expires(exp) => return Err(StatusCode::GATEWAY_TIMEOUT),
         response = sender.send_request(req) => response.map_err(|_| StatusCode::BAD_GATEWAY)?,
     };
+    let websocket = client_upgrade.is_some();
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let Some(client_upgrade) = client_upgrade else {
             return Err(StatusCode::BAD_GATEWAY);
         };
         let server_upgrade = hyper::upgrade::on(&mut response);
         tokio::spawn(async move {
-            let _slot = slot;
+            let _keep = keep;
             let copy = async {
                 let (client, server) = tokio::try_join!(client_upgrade, server_upgrade)?;
                 let _ = tokio::io::copy_bidirectional(
@@ -912,7 +999,7 @@ async fn http_proxy(State(relay): State<Arc<Relay>>, mut req: Request) -> HttpRe
                 .await;
                 Ok::<(), hyper::Error>(())
             };
-            tokio::select! { _ = copy => {}, _ = access.cancel.cancelled() => {}, _ = expires(grant.exp) => {} }
+            tokio::select! { _ = copy => {}, _ = cancel.cancelled() => {}, _ = expires(exp) => {} }
         });
     }
     let upgraded = websocket && response.status() == StatusCode::SWITCHING_PROTOCOLS;
