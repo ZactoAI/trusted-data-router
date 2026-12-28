@@ -148,7 +148,12 @@ class PairTest(unittest.TestCase):
         def ask(data=None, method=None):
             request = urllib.request.Request(f"https://localhost:{port}/v1/http/{route}/x", data=data, method=method,
                                              headers={"x-trusted-access": access})
-            return urllib.request.urlopen(request, timeout=10, context=tls)
+            try:
+                return urllib.request.urlopen(request, timeout=10, context=tls)
+            except urllib.error.HTTPError as error:
+                # The front answers with a page, a relay with nothing.
+                logs = subprocess.run([*map(str, compose), "logs", "--tail", "20"], capture_output=True, text=True).stdout
+                raise AssertionError(f"{error}: {error.read()[:200]!r}\n{logs}") from error
 
         def tunnels(relay):
             status = subprocess.run([*map(str, compose), "exec", "-T", f"relay-{relay}", "curl", "-fsS",

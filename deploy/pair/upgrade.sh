@@ -21,7 +21,7 @@ image() { docker inspect -f '{{.Image}}' "$(compose ps -aq "relay-$1")"; }
 front() { # [RELAY]: send new requests to both, or to all but RELAY
   local file one; file=$(setting TRUSTED_ROUTER_FRONT)/relays.conf
   for one in a b; do
-    echo "server 127.0.0.1:$(port $one) max_fails=1 fail_timeout=1s$([ "$one" != "${1:-}" ] || echo ' down');"
+    echo "server 127.0.0.1:$(port $one) max_fails=0$([ "$one" != "${1:-}" ] || echo ' down');"
   done > "$file.new"
   chmod 644 "$file.new"; mv "$file.new" "$file"
   compose exec -T front nginx -t -q && compose exec -T front nginx -s reload 2>/dev/null
