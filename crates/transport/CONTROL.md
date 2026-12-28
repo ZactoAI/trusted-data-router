@@ -17,6 +17,20 @@ export TRUSTED_ROUTER_ID=relay-a
 export TRUSTED_ROUTER_TOKEN_FILE=/private/router-sync.token
 ```
 
+Two relays can serve one router beside each other (`deploy/pair`). Each has its own
+database and these settings:
+
+- `TRUSTED_ROUTER_MEMBER`: its name, sent as `X-Fleet-Router-Member`. Fleet keeps what
+  each member has applied, and answers with the member's name. A named relay refuses an
+  answer without it: a Fleet that knows no members would take a revocation that one relay
+  applied as applied by both.
+- `TRUSTED_ROUTER_PEER`: the other relay's loopback address. A caller's request for a
+  route without a tunnel here goes there, once, before its body is read, and so does
+  every new one while this relay stops. The peer verifies it like any other. A
+  revocation sent to one relay is applied by both, or fails.
+- `TRUSTED_ROUTER_DRAIN_SECONDS`: how long a stopping relay lets open streams finish,
+  30 by default.
+
 The token file must be absolute, private (0600), bounded and regular. Issue a
 namespace token with the **exclusive** `router_sync` permission, no tag or app
 grants; enroll its token ID and the relay's existing JWT issuer with an

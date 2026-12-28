@@ -32,3 +32,11 @@ jobs:
         run: |
           cargo test --locked -p trusted-router-transport --test chisel_process -- --ignored
           cargo test --locked -p trusted-router-transport --test data_plane upstream_chisel -- --ignored
+          cargo test --locked -p trusted-router-transport --test two_relays upstream_chisel -- --ignored
+      - name: Replace both relays under an open stream
+        env:
+          TRUSTED_ROUTER_TUNNEL_BINARY: ${{ runner.temp }}/trusted-router-tunnel
+          TRUSTED_ROUTER_PAIR_BINARY: target/debug/trusted-data-router
+        run: |
+          cargo build --locked -p trusted-router-transport --bin trusted-data-router
+          python3 -m unittest deploy/tests/test_pair.py
