@@ -37,6 +37,7 @@ jobs:
         env:
           TRUSTED_ROUTER_TUNNEL_BINARY: ${{ runner.temp }}/trusted-router-tunnel
           TRUSTED_ROUTER_PAIR_BINARY: target/debug/trusted-data-router
+          TRUSTED_ROUTER_DOCKER_RESTARTS: 3
         run: |
           cargo build --locked -p trusted-router-transport --bin trusted-data-router
           python3 -m unittest deploy/tests/test_pair.py
