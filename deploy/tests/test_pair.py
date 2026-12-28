@@ -284,7 +284,13 @@ class PairTest(unittest.TestCase):
         for _ in range(int(os.environ.get("TRUSTED_ROUTER_DOCKER_RESTARTS", 0))):
             run("sudo", "systemctl", "restart", "docker")
             run("docker", "start", f"{name}-fleet")
+            restarted = time.monotonic()
             back()
+            while [tunnels("a"), tunnels("b")] != [1, 1]:
+                states = run("docker", "ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}} {{.Status}}")
+                self.assertLess(time.monotonic(), restarted + 90, f"both relays are back\n{states}")
+                time.sleep(.5)
+            print(f"both relays serve {time.monotonic() - restarted:.0f} s after a restart of Docker")
         print(f"\n{output}{asked[0]} requests, none failed, longest {longest[0]:.2f} s")
 
 
